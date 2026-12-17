@@ -69,6 +69,8 @@ GEMINI_MODELS = [
 # gemini-3.8-flash hangs (no bytes until timeout) as of 2026-10-18; keep it
 # out of the default list. Override anytime with the GEMINI_MODELS env var.
 GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "25"))
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 STORE_URL = "https://cezma.com/store/mixorabuy"
 CHANNEL_URL = "https://t.me/mixorabuystore"
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
@@ -574,6 +576,51 @@ def _extract_text(data: dict) -> tuple[str, str]:
     return "", ""
 
 
+def ask_groq(chat_id, user_text: str, system_prompt: str = None,
+             max_tokens: int = 2048) -> str:
+    """Free fallback model (Groq) used only when Gemini returns nothing."""
+    if not GROQ_API_KEY:
+        return ""
+    history = HISTORY.setdefault(chat_id, deque(maxlen=HISTORY_TURNS * 2))
+    messages = [{"role": "system", "content": system_prompt or SYSTEM_PROMPT}]
+    for role, text in history:
+        messages.append(
+            {"role": "assistant" if role == "model" else "user", "content": text}
+        )
+    messages.append({"role": "user", "content": user_text})
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GROQ_MODEL,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.4,
+            },
+            timeout=20,
+        )
+    except Exception:
+        logger.exception("Groq request failed")
+        return ""
+    if resp.status_code != 200:
+        logger.warning("Groq error %s: %s", resp.status_code, resp.text[:300])
+        return ""
+    try:
+        text = (resp.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
+    except Exception:
+        logger.exception("Groq response parse failed")
+        return ""
+    text = (text or "").strip()
+    if text:
+        history.append(("user", user_text))
+        history.append(("model", text))
+    return text
+
+
 def ask_gemini(chat_id, user_text: str, system_prompt: str = None,
                max_tokens: int = 2048) -> str:
     history = HISTORY.setdefault(chat_id, deque(maxlen=HISTORY_TURNS * 2))
@@ -632,6 +679,10 @@ def ask_gemini(chat_id, user_text: str, system_prompt: str = None,
                 time.sleep(2)
                 continue
             break
+
+    groq_reply = ask_groq(chat_id, user_text, system_prompt, max_tokens)
+    if groq_reply:
+        return groq_reply
 
     return FALLBACK
 
